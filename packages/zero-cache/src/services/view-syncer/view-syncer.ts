@@ -28,6 +28,7 @@ import type {
   InspectUpBody,
   InspectUpMessage,
 } from '../../../../zero-protocol/src/inspect-up.ts';
+import type {UpQueriesPatchOp} from '../../../../zero-protocol/src/queries-patch.ts';
 import {clampTTL, MAX_TTL_MS} from '../../../../zql/src/query/ttl.ts';
 import {
   transformAndHashQuery,
@@ -881,25 +882,48 @@ export class ViewSyncerService implements ViewSyncer, ActivityBasedService {
         // Apply requested patches.
         lc.debug?.(`applying ${desiredQueriesPatch?.length} query patches`);
         if (desiredQueriesPatch?.length) {
+          const putPatches: Extract<UpQueriesPatchOp, {op: 'put'}>[] = [];
+          const delHashes: string[] = [];
+          const flushPutPatches = () => {
+            if (putPatches.length === 0) {
+              return;
+            }
+            patches.push(...updater.putDesiredQueries(clientID, putPatches));
+            putPatches.length = 0;
+          };
+          const flushDelPatches = () => {
+            if (delHashes.length === 0) {
+              return;
+            }
+            patches.push(
+              ...updater.markDesiredQueriesAsInactive(
+                clientID,
+                delHashes,
+                ttlClock,
+              ),
+            );
+            delHashes.length = 0;
+          };
+
           for (const patch of desiredQueriesPatch) {
             switch (patch.op) {
               case 'put':
-                patches.push(...updater.putDesiredQueries(clientID, [patch]));
+                flushDelPatches();
+                putPatches.push(patch);
                 break;
               case 'del':
-                patches.push(
-                  ...updater.markDesiredQueriesAsInactive(
-                    clientID,
-                    [patch.hash],
-                    ttlClock,
-                  ),
-                );
+                flushPutPatches();
+                delHashes.push(patch.hash);
                 break;
               case 'clear':
+                flushPutPatches();
+                flushDelPatches();
                 patches.push(...updater.clearDesiredQueries(clientID));
                 break;
             }
           }
+          flushPutPatches();
+          flushDelPatches();
         }
 
         const clientIDsToDelete: Set<string> = new Set();

@@ -67,6 +67,15 @@ export type CVRFlushStats = {
   statements: number;
 };
 
+type DesiredQueryBatchWrite = {
+  newVersion: CVRVersion;
+  queryID: string;
+  clientID: string;
+  deleted: boolean;
+  inactivatedAt: TTLClock | undefined;
+  ttl: number;
+};
+
 const tracer = trace.getTracer('cvr-store', version);
 
 function asQuery(row: QueriesRow): QueryRecord {
@@ -484,14 +493,37 @@ export class CVRStore {
   }
 
   putQuery(query: QueryRecord): void {
-    const change: QueriesRow = queryRecordToQueryRow(this.#id, query);
-    // ${JSON.stringify(change.queryArgs)}::text::json is used because postgres.js
-    // gets confused if the input is `[boolean]` and throws an error saying a bool
-    // cannot be converted to json.
-    // https://github.com/porsager/postgres/issues/386
+    this.putQueriesBatch([query]);
+  }
+
+  putQueriesBatch(queries: readonly QueryRecord[]): void {
+    if (queries.length === 0) {
+      return;
+    }
+
+    const changes = queries.map(query =>
+      queryRecordToQueryRow(this.#id, query),
+    );
+    const queryRows = changes.map(change => ({
+      clientGroupID: change.clientGroupID,
+      queryHash: change.queryHash,
+      clientAST: change.clientAST,
+      queryName: change.queryName,
+      // Stored as TEXT to preserve the existing ::text::json cast behavior.
+      // https://github.com/porsager/postgres/issues/386
+      queryArgsText:
+        change.queryArgs === null ? null : JSON.stringify(change.queryArgs),
+      patchVersion: change.patchVersion,
+      transformationHash: change.transformationHash,
+      transformationVersion: change.transformationVersion,
+      internal: change.internal,
+      deleted: change.deleted ?? false,
+    }));
+
     this.#writes.add({
-      stats: {queries: 1},
-      write: tx => tx`INSERT INTO ${this.#cvr('queries')} (
+      stats: {queries: queryRows.length},
+      write: tx => tx`
+      INSERT INTO ${this.#cvr('queries')} (
         "clientGroupID",
         "queryHash",
         "clientAST",
@@ -502,28 +534,40 @@ export class CVRStore {
         "transformationVersion",
         "internal",
         "deleted"
-      ) VALUES (
-        ${change.clientGroupID},
-        ${change.queryHash},
-        ${change.clientAST},
-        ${change.queryName},
-        ${change.queryArgs === undefined ? null : JSON.stringify(change.queryArgs)}::text::json,
-        ${change.patchVersion},
-        ${change.transformationHash ?? null},
-        ${change.transformationVersion ?? null},
-        ${change.internal},
-        ${change.deleted ?? false}
+      )
+      SELECT
+        x."clientGroupID",
+        x."queryHash",
+        x."clientAST",
+        x."queryName",
+        x."queryArgsText"::text::json,
+        x."patchVersion",
+        x."transformationHash",
+        x."transformationVersion",
+        x."internal",
+        x."deleted"
+      FROM json_to_recordset(${queryRows}) AS x(
+        "clientGroupID" TEXT,
+        "queryHash" TEXT,
+        "clientAST" JSONB,
+        "queryName" TEXT,
+        "queryArgsText" TEXT,
+        "patchVersion" TEXT,
+        "transformationHash" TEXT,
+        "transformationVersion" TEXT,
+        "internal" BOOL,
+        "deleted" BOOL
       )
       ON CONFLICT ("clientGroupID", "queryHash")
-      DO UPDATE SET 
-        "clientAST" = ${change.clientAST},
-        "queryName" = ${change.queryName},
-        "queryArgs" = ${change.queryArgs === undefined ? null : JSON.stringify(change.queryArgs)}::text::json,
-        "patchVersion" = ${change.patchVersion},
-        "transformationHash" = ${change.transformationHash ?? null},
-        "transformationVersion" = ${change.transformationVersion ?? null},
-        "internal" = ${change.internal},
-        "deleted" = ${change.deleted ?? false}`,
+      DO UPDATE SET
+        "clientAST" = excluded."clientAST",
+        "queryName" = excluded."queryName",
+        "queryArgs" = excluded."queryArgs",
+        "patchVersion" = excluded."patchVersion",
+        "transformationHash" = excluded."transformationHash",
+        "transformationVersion" = excluded."transformationVersion",
+        "internal" = excluded."internal",
+        "deleted" = excluded."deleted"`,
     });
   }
 
@@ -590,23 +634,93 @@ export class CVRStore {
     inactivatedAt: TTLClock | undefined,
     ttl: number,
   ): void {
-    const change: DesiresRow = {
-      clientGroupID: this.#id,
-      clientID: client.id,
-      deleted,
-      inactivatedAt: inactivatedAt ?? null,
-      patchVersion: versionString(newVersion),
-      queryHash: query.id,
+    this.putDesiredQueriesBatch([
+      {
+        newVersion,
+        queryID: query.id,
+        clientID: client.id,
+        deleted,
+        inactivatedAt,
+        ttl,
+      },
+    ]);
+  }
 
-      // ttl is in ms but the postgres table uses INTERVAL which treats numbers as seconds
-      ttl: ttl < 0 ? null : ttl / 1000,
-    };
+  putDesiredQueriesBatch(
+    desiredQueries: readonly DesiredQueryBatchWrite[],
+  ): void {
+    if (desiredQueries.length === 0) {
+      return;
+    }
+
+    const changes = desiredQueries.map(
+      ({
+        newVersion,
+        queryID,
+        clientID,
+        deleted,
+        inactivatedAt,
+        ttl,
+      }): DesiresRow & {
+        inactivatedAtMs: number | null;
+        ttlSeconds: number | null;
+      } => ({
+        clientGroupID: this.#id,
+        clientID,
+        queryHash: queryID,
+        patchVersion: versionString(newVersion),
+        deleted,
+        // ttl is in ms, converted to interval in SQL.
+        ttl: ttl < 0 ? null : ttl / 1000,
+        inactivatedAt: inactivatedAt ?? null,
+        ttlSeconds: ttl < 0 ? null : ttl / 1000,
+        inactivatedAtMs: inactivatedAt ?? null,
+      }),
+    );
+
     this.#writes.add({
-      stats: {desires: 1},
+      stats: {desires: changes.length},
       write: tx => tx`
-      INSERT INTO ${this.#cvr('desires')} ${tx(change)}
+      INSERT INTO ${this.#cvr('desires')} (
+        "clientGroupID",
+        "clientID",
+        "queryHash",
+        "patchVersion",
+        "deleted",
+        "ttl",
+        "inactivatedAt"
+      )
+      SELECT
+        x."clientGroupID",
+        x."clientID",
+        x."queryHash",
+        x."patchVersion",
+        x."deleted",
+        CASE
+          WHEN x."ttlSeconds" IS NULL THEN NULL
+          ELSE x."ttlSeconds" * interval '1 second'
+        END,
+        CASE
+          WHEN x."inactivatedAtMs" IS NULL THEN NULL
+          ELSE to_timestamp(x."inactivatedAtMs" / 1000.0)
+        END
+      FROM json_to_recordset(${changes}) AS x(
+        "clientGroupID" TEXT,
+        "clientID" TEXT,
+        "queryHash" TEXT,
+        "patchVersion" TEXT,
+        "deleted" BOOL,
+        "ttl" DOUBLE PRECISION,
+        "inactivatedAt" DOUBLE PRECISION,
+        "ttlSeconds" DOUBLE PRECISION,
+        "inactivatedAtMs" DOUBLE PRECISION
+      )
         ON CONFLICT ("clientGroupID", "clientID", "queryHash")
-        DO UPDATE SET ${tx(change)}
+        DO UPDATE SET
+          "patchVersion" = excluded."patchVersion",
+          "deleted" = excluded."deleted",
+          "ttl" = excluded."ttl",
+          "inactivatedAt" = excluded."inactivatedAt"
       `,
     });
   }

@@ -350,9 +350,19 @@ export class CVRConfigDrivenUpdater extends CVRUpdater {
       }
       const newVersion = this._ensureNewVersion();
       client.desiredQueryIDs = [...union(current, needed)].sort(stringCompare);
+      const queryByHash = new Map(queries.map(query => [query.hash, query]));
+      const queryWrites: QueryRecord[] = [];
+      const desiredQueryWrites: {
+        newVersion: CVRVersion;
+        queryID: string;
+        clientID: string;
+        deleted: boolean;
+        inactivatedAt: TTLClock | undefined;
+        ttl: number;
+      }[] = [];
 
       for (const id of needed) {
-        const q = must(queries.find(({hash}) => hash === id));
+        const q = must(queryByHash.get(id));
         const {ast, name, args} = q;
 
         const ttl = clampTTL(q.ttl ?? DEFAULT_TTL_MS);
@@ -373,16 +383,18 @@ export class CVRConfigDrivenUpdater extends CVRUpdater {
           patch: {type: 'query', op: 'put', id, clientID},
         });
 
-        this._cvrStore.putQuery(query);
-        this._cvrStore.putDesiredQuery(
+        queryWrites.push(query);
+        desiredQueryWrites.push({
           newVersion,
-          query,
-          client,
-          false,
+          queryID: query.id,
+          clientID: client.id,
+          deleted: false,
           inactivatedAt,
           ttl,
-        );
+        });
       }
+      this._cvrStore.putQueriesBatch(queryWrites);
+      this._cvrStore.putDesiredQueriesBatch(desiredQueryWrites);
       return patches;
     });
   }
@@ -421,6 +433,15 @@ export class CVRConfigDrivenUpdater extends CVRUpdater {
       client.desiredQueryIDs = [...difference(current, remove)].sort(
         stringCompare,
       );
+      const queryWrites: QueryRecord[] = [];
+      const desiredQueryWrites: {
+        newVersion: CVRVersion;
+        queryID: string;
+        clientID: string;
+        deleted: boolean;
+        inactivatedAt: TTLClock | undefined;
+        ttl: number;
+      }[] = [];
 
       for (const id of remove) {
         const query = this._cvr.queries[id];
@@ -450,20 +471,22 @@ export class CVRConfigDrivenUpdater extends CVRUpdater {
           }
         }
 
-        this._cvrStore.putQuery(query);
-        this._cvrStore.putDesiredQuery(
+        queryWrites.push(query);
+        desiredQueryWrites.push({
           newVersion,
-          query,
-          client,
-          true,
+          queryID: query.id,
+          clientID: client.id,
+          deleted: true,
           inactivatedAt,
           ttl,
-        );
+        });
         patches.push({
           toVersion: newVersion,
           patch: {type: 'query', op: 'del', id, clientID},
         });
       }
+      this._cvrStore.putQueriesBatch(queryWrites);
+      this._cvrStore.putDesiredQueriesBatch(desiredQueryWrites);
       return patches;
     });
   }
