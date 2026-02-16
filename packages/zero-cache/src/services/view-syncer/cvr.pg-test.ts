@@ -1023,7 +1023,7 @@ describe('view-syncer/cvr', () => {
         "queries": 10,
         "rows": 0,
         "rowsDeferred": 0,
-        "statements": 22,
+        "statements": 14,
       }
     `);
     expect(updated).toEqual({
